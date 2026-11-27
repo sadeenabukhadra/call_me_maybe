@@ -1,46 +1,87 @@
-
 """Main entry point of the Call Me Maybe project."""
+
+import sys
+import time
 
 from pydantic import ValidationError
 
 from src.cli import parse_arguments
+from src.constrained_decoder import DecodingError
+from src.function_caller import FunctionCaller
+from src.llm_handler import LLMHandler
+from src.output import save_results
 from src.parser import load_input_files
 from src.validator import (
     validate_function_definitions,
-    validate_test_cases,
+    validate_prompts,
 )
+from src.vocabulary import load_vocabulary
 
 
-def main() -> None:
-    """Run the function calling application."""
+def main() -> int:
+    """Run the function calling application.
+
+    Returns:
+        The process exit code (0 on success).
+    """
     args = parse_arguments()
 
     try:
-        # Load input JSON files.
-        functions_data, tests_data = load_input_files(
+        functions_data, prompts_data = load_input_files(
             args.functions_definition,
             args.input,
         )
-
-        # Validate the loaded data.
-        function_definitions = validate_function_definitions(
-            functions_data
-        )
-
-        test_cases = validate_test_cases(tests_data)
-
-        print("Input files loaded successfully.")
-        print(f"Function definitions: {len(function_definitions)}")
-        print(f"Test cases: {len(test_cases)}")
-
-        print(
-            "Input validation completed successfully."
-        )
-
+        definitions = validate_function_definitions(functions_data)
+        prompts = validate_prompts(prompts_data)
     except (OSError, ValueError, ValidationError) as error:
-        print(f"Error: {error}")
-        raise SystemExit(1) from error
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+
+    try:
+        llm = LLMHandler()
+        vocab = load_vocabulary(llm.vocab_path())
+    except (OSError, ValueError, RuntimeError, ImportError) as error:
+        print(f"Error: cannot load the model: {error}", file=sys.stderr)
+        return 1
+
+    caller = FunctionCaller(llm=llm, vocab=vocab, definitions=definitions)
+
+    results = []
+    failed = 0
+    for index, item in enumerate(prompts, start=1):
+        if not item.prompt.strip():
+            print(f"[{index}/{len(prompts)}] Skipped: empty prompt")
+            failed += 1
+            continue
+        started = time.monotonic()
+        try:
+            call = caller.call(item.prompt)
+        except (DecodingError, ValueError, RuntimeError) as error:
+            print(f"[{index}/{len(prompts)}] Failed: {error}")
+            failed += 1
+            continue
+        results.append(call.model_dump())
+        elapsed = time.monotonic() - started
+        print(
+            f"[{index}/{len(prompts)}] {call.name} "
+            f"{call.parameters} ({elapsed:.1f}s)"
+        )
+
+    try:
+        save_results(results, args.output)
+    except (OSError, TypeError, ValueError) as error:
+        print(f"Error: cannot write output: {error}", file=sys.stderr)
+        return 1
+
+    print(f"Saved {len(results)} result(s) to {args.output}")
+    if failed:
+        print(f"{failed} prompt(s) could not be processed.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        sys.exit(130)

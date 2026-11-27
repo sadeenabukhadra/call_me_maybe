@@ -1,4 +1,3 @@
-
 """Module responsible for saving function calling results."""
 
 import json
@@ -10,8 +9,7 @@ def save_results(
     results: list[dict[str, Any]],
     output_path: str | Path,
 ) -> None:
-    """
-    Save function calling results to a JSON file.
+    """Save function calling results to a JSON file.
 
     Args:
         results: List of generated function calling results.
@@ -34,5 +32,4 @@ def save_results(
             ensure_ascii=False,
             allow_nan=False,
         )
-
         file.write("\n")

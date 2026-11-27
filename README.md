@@ -1,171 +1,160 @@
-*This activity has been created as part of the 42 curriculum by sabu-kha.*
+*This project has been created as part of the 42 curriculum by sabu-kha.*
 
-# Call Me Maybe
+# call me maybe
 
 ## Description
 
-**Call Me Maybe** is a Python project that explores function calling with a language model using constrained decoding.
+This program turns a request written in plain language into a function call.
+It does not solve the request. For `What is the sum of 265 and 345?` it
+returns which function to call and with which arguments:
 
-The application receives natural-language prompts and a set of function definitions. Its goal is to identify the appropriate function and generate parameters that match the function's expected schema.
-
-For example:
-
-**Input:**
-```text
-What is the sum of 40 and 2?
-```
-
-**Expected output:**
 ```json
 {
-  "prompt": "What is the sum of 40 and 2?",
+  "prompt": "What is the sum of 265 and 345?",
   "name": "fn_add_numbers",
-  "parameters": {
-    "a": 40,
-    "b": 2
-  }
+  "parameters": { "a": 265.0, "b": 345.0 }
 }
 ```
 
-## Project Structure
-
-```text
-call_me_maybe/
-├── data/
-│   ├── input/
-│   │   ├── functions_definition.json
-│   │   └── function_calling_tests.json
-│   └── output/
-├── llm_sdk/
-├── src/
-│   ├── __init__.py
-│   ├── __main__.py
-│   ├── cli.py
-│   ├── parser.py
-│   ├── validator.py
-│   ├── vocabulary.py
-│   ├── llm_handler.py
-│   ├── constrained_decoder.py
-│   └── output.py
-├── Makefile
-├── pyproject.toml
-├── uv.lock
-└── README.md
-```
+The model is **Qwen/Qwen3-0.6B**. A small model often writes broken JSON when
+asked freely, so every generated value goes through **constrained decoding**:
+tokens that would break the expected format are removed before one is chosen.
 
 ## Instructions
 
-### Requirements
-
-- Python 3.10 or higher
-- [uv](https://docs.astral.sh/uv/)
-- Git
-
-### Installation
-
-Clone the repository:
+Requirements: Python 3.10 or newer and
+[`uv`](https://docs.astral.sh/uv/). The `llm_sdk` package must be in
+`llm_sdk/`. The model is downloaded on the first run.
 
 ```bash
-git clone <repository-url>
-cd call_me_maybe
+make install   # create the environment and install dependencies
+make run       # run on the default files
+make debug     # run under pdb
+make lint      # flake8 and mypy
+make clean     # remove caches
 ```
 
-Install dependencies:
+If your home directory is small, point the model cache somewhere else with
+the `HF_HOME` environment variable before running.
 
-```bash
-make install
-```
-
-### Execution
-
-Run the application:
-
-```bash
-make run
-```
-
-Or run it directly:
-
-```bash
-uv run python -m src
-```
-
-### Custom input files
-
-The application supports custom file paths:
+Custom files:
 
 ```bash
 uv run python -m src \
-  --functions_definition path/to/functions.json \
-  --input path/to/tests.json \
-  --output path/to/results.json
+  --functions_definition data/input/functions_definition.json \
+  --input data/input/function_calling_tests.json \
+  --output data/output/function_calling_results.json
 ```
+
+## Algorithm explanation
+
+### Overview
+
+1. Load and validate the function definitions and the prompts.
+2. Load the model and its vocabulary file, and turn each byte-level token
+   back into the text it stands for.
+3. For each prompt, build a context describing the functions and the request.
+4. Write the fixed parts of the JSON (braces, keys, commas) in code, and let
+   the model generate only the function name and the argument values.
+
+### Token masking
+
+At each step the model gives one score (logit) per token. The active
+constraint returns the IDs of the allowed tokens, every other score is set to
+`-inf`, and the highest remaining score is chosen.
+
+| Constraint         | Allowed tokens                                     |
+|--------------------|----------------------------------------------------|
+| `ChoiceConstraint` | Those keeping the text a prefix of a valid option  |
+| `StringConstraint` | Valid JSON string content and valid escapes        |
+| `NumberConstraint` | Those keeping the text a valid number or integer   |
+
+`ChoiceConstraint` is used for function names and booleans. Once only one
+option is still possible, its remaining characters are added without calling
+the model.
+
+### Ending a field
+
+Tokenizers often join punctuation, for example `"}` or `}}`. A field
+therefore ends on any token that starts the delimiter:
+
+- a string ends at the first unescaped quote inside a token, and the text
+  before that quote is kept;
+- a number ends on a token beginning with `,`, `}`, `]` or whitespace, only
+  if the number is already complete.
+
+Numbers are limited to about 24 characters and strings to a length based on
+the request, so generation always stops.
+
+## Design decisions
+
+- **Structure in code, content from the model.** Fewer model calls, and the
+  structure cannot be wrong.
+- **Nothing forced while the name is ambiguous.** Forcing the shared prefix
+  `fn_` would split the name differently from how the model naturally
+  tokenizes it, and bias the choice.
+- **Chat format prompt.** The prompt follows the Qwen3 chat format with an
+  empty thinking block. The prompt guides the choice; validity comes from
+  the masks.
+- **Greedy decoding.** The same input gives the same output.
+- **Pydantic** validates the inputs and results and defines the classes.
+- **numpy** masks the whole vocabulary quickly.
+
+## Performance analysis
+
+- **Reliability:** names always come from the definitions file and values
+  match their declared types, because invalid tokens cannot be selected.
+- **Accuracy:** choosing the function and the value is still up to a small
+  model, so some answers can be wrong, mostly regular expressions.
+- **Speed:** one forward pass per generated token. Fixed template text and
+  forced name endings cost no model call. The time for each prompt is
+  printed when the program runs.
+
+## Challenges faced
+
+- **Wrong function chosen.** Many different prompts all returned the square
+  root function. The shared prefix of the names was forced before the model
+  could choose, and the prompt did not use the chat format. Both were
+  changed.
+- **Values running too long.** Only an exact `"`, `,` or `}` token could end
+  a field, so joined tokens were rejected and generation continued. Fields now
+  end on any token that starts the delimiter.
+- **Byte-level tokens.** The vocabulary file stores bytes as placeholder
+  characters, which must be decoded before checking a token.
+- **Linting.** `flake8 .` also scanned the virtual environment and
+  `llm_sdk`; `.flake8` now excludes them.
+
+## Testing strategy
+
+- Run the provided prompts with `make run` and compare each function and
+  argument with what the request asks.
+- Try edge cases: empty prompts, quotes and backslashes, negative and decimal
+  numbers, large numbers, missing files and invalid JSON.
+- Test the decoder without the real model by replacing it with one that
+  returns random scores, and check that the output stays valid.
+- Run `make lint` after every change.
+
+## Example usage
+
+```bash
+$ make run
+[1/11] fn_add_numbers {'a': 2.0, 'b': 3.0} (<time>s)
+...
+Saved 11 result(s) to data/output/function_calling_results.json
+```
+
+This shows the format of the output; values depend on the model.
 
 ## Resources
 
-- Python documentation: https://docs.python.org/3/
-- Pydantic documentation: https://docs.pydantic.dev/
-- NumPy documentation: https://numpy.org/doc/
-- Hugging Face documentation: https://huggingface.co/docs
-- uv documentation: https://docs.astral.sh/uv/
+- [Qwen3-0.6B model card](https://huggingface.co/Qwen/Qwen3-0.6B)
+- [Pydantic documentation](https://docs.pydantic.dev/)
+- [NumPy documentation](https://numpy.org/doc/)
+- [JSON syntax](https://www.json.org/)
+- [uv documentation](https://docs.astral.sh/uv/)
 
-## Algorithm
+### AI usage
 
-The project is organized into separate modules:
-
-1. **Parser:** Reads function definitions and test prompts from JSON files.
-2. **Validator:** Checks that input data follows the expected structure and types.
-3. **Vocabulary:** Provides token-to-ID and ID-to-token mappings.
-4. **LLM Handler:** Provides an interface to the language model for encoding, decoding, and retrieving token logits.
-5. **Constrained Decoder:** Responsible for guiding token generation according to the available function definitions and valid output structure.
-6. **Output:** Saves generated function calls to a JSON file.
-
-The intended decoding process uses the model's next-token scores and the allowed output structure to guide generation. The incremental token-filtering mechanism is still under development.
-
-## Design Decisions
-
-- **Modular architecture:** Each component has a specific responsibility.
-- **Pydantic validation:** Used to validate input structures and function definitions.
-- **JSON configuration:** Function definitions are stored separately from the application logic.
-- **SDK abstraction:** Model operations are handled through the provided `llm_sdk` interface.
-- **Type hints and documentation:** Used to improve readability and maintainability.
-
-## Testing Strategy
-
-The project uses the provided function definitions and test prompts to check:
-
-- JSON input loading.
-- Function definition validation.
-- Test case validation.
-- Vocabulary mapping.
-- Function name validation.
-- Parameter names and types.
-- Complete function-call structure.
-- JSON output generation.
-
-The input dataset currently contains five function definitions and eleven test cases.
-
-## Challenges
-
-- Understanding how tokenization maps text to token IDs.
-- Working with model logits to guide next-token generation.
-- Designing a decoding mechanism that respects function schemas.
-- Handling incomplete JSON prefixes during generation.
-- Ensuring that generated parameters match the selected function definition.
-
-## Performance Analysis
-
-The project aims to generate valid function calls while maintaining accurate function selection and parameter extraction.
-
-Performance will be evaluated using:
-
-- Function selection accuracy.
-- Parameter extraction accuracy.
-- Output schema validity.
-- Generation time.
-
-Actual performance measurements will be added after the end-to-end implementation and evaluation.
-
-## AI Usage
-
-AI tools may be used as learning and development assistants to help understand concepts, review implementation decisions, and troubleshoot errors. The project implementation and technical decisions should be understood and reviewed by the project author.
+An AI assistant (Claude) was used to find why the wrong functions were being
+chosen, to change the name selection, field endings, prompt and lint setup,
+to test the decoder with a stand-in model, and to write this README.

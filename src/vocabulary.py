@@ -1,45 +1,111 @@
-
-"""Module responsible for loading and accessing the model vocabulary."""
+"""Load the tokenizer vocabulary and expose each token as plain text."""
 
 import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, model_validator
 
 
-class Vocabulary(BaseModel):
-    """Represent a tokenizer vocabulary and its token IDs."""
+def _build_byte_decoder() -> dict[str, int]:
+    """Return the inverse of the GPT-2 byte-to-unicode table."""
+    printable = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("\u00a1"), ord("\u00ac") + 1))
+        + list(range(ord("\u00ae"), ord("\u00ff") + 1))
+    )
+    codepoints = printable[:]
+    extra = 0
+    for byte in range(256):
+        if byte not in printable:
+            printable.append(byte)
+            codepoints.append(256 + extra)
+            extra += 1
+    return {chr(cp): byte for byte, cp in zip(printable, codepoints)}
 
-    model_config = ConfigDict(strict=True)
+
+_BYTE_DECODER = _build_byte_decoder()
+
+
+def token_to_text(token: str) -> str | None:
+    """Convert a byte-level BPE token to the text it stands for.
+
+    Args:
+        token: Token as stored in the vocabulary file.
+
+    Returns:
+        The decoded text, or None if the token is not valid UTF-8 on
+        its own (for example half of a multi-byte character).
+    """
+    try:
+        raw = bytes(_BYTE_DECODER[char] for char in token)
+        return raw.decode("utf-8")
+    except (KeyError, UnicodeDecodeError):
+        return None
+
+
+class Vocabulary(BaseModel):
+    """Map token IDs to the text they produce, with fast lookups."""
+
+    model_config = ConfigDict(strict=True, arbitrary_types_allowed=True)
 
     token_to_id: dict[str, int]
+    texts: list[str | None] = []
+    by_first_char: dict[str, list[int]] = {}
+    plain_mask: Any = None
+    special_ids: list[int] = []
+    number_ids: list[int] = []
 
     @model_validator(mode="after")
-    def validate_unique_ids(self) -> "Vocabulary":
-        """Ensure that each token ID belongs to only one token."""
+    def build_tables(self) -> "Vocabulary":
+        """Check ID uniqueness and precompute the lookup tables."""
         ids = list(self.token_to_id.values())
-
         if len(ids) != len(set(ids)):
             raise ValueError("Vocabulary contains duplicate token IDs.")
+        if ids and min(ids) < 0:
+            raise ValueError("Vocabulary contains a negative token ID.")
 
+        size = (max(ids) + 1) if ids else 0
+        texts: list[str | None] = [None] * size
+        for token, token_id in self.token_to_id.items():
+            texts[token_id] = token_to_text(token)
+
+        first: dict[str, list[int]] = {}
+        plain = np.zeros(size, dtype=bool)
+        special: list[int] = []
+        numeric: list[int] = []
+        for token_id, text in enumerate(texts):
+            if not text:
+                continue
+            first.setdefault(text[0], []).append(token_id)
+            if '"' in text or "\\" in text:
+                # Checked one by one by the string constraint.
+                special.append(token_id)
+                continue
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+                continue
+            plain[token_id] = True
+            if set(text) <= set("0123456789.-"):
+                numeric.append(token_id)
+
+        self.texts = texts
+        self.by_first_char = first
+        self.plain_mask = plain
+        self.special_ids = special
+        self.number_ids = numeric
         return self
 
     @property
-    def id_to_token(self) -> dict[int, str]:
-        """Return a mapping from token IDs to tokens."""
-        return {
-            token_id: token
-            for token, token_id in self.token_to_id.items()
-        }
+    def size(self) -> int:
+        """Return the number of token slots (highest ID + 1)."""
+        return len(self.texts)
 
-    def get_token_id(self, token: str) -> int | None:
-        """Return the ID of a token, or None if it does not exist."""
-        return self.token_to_id.get(token)
-
-    def get_token(self, token_id: int) -> str | None:
-        """Return the token for an ID, or None if it does not exist."""
-        return self.id_to_token.get(token_id)
+    def text_of(self, token_id: int) -> str:
+        """Return the text of a token, or an empty string if unusable."""
+        if 0 <= token_id < len(self.texts):
+            return self.texts[token_id] or ""
+        return ""
 
 
 def load_vocabulary(file_path: str | Path) -> Vocabulary:
@@ -49,12 +115,10 @@ def load_vocabulary(file_path: str | Path) -> Vocabulary:
     try:
         with path.open("r", encoding="utf-8") as file:
             data: Any = json.load(file)
-
     except FileNotFoundError:
         raise FileNotFoundError(
             f"Vocabulary file not found: {path}"
         ) from None
-
     except json.JSONDecodeError as error:
         raise ValueError(
             f"Invalid vocabulary JSON in {path}: {error}"

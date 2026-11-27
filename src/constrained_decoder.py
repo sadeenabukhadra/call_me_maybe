@@ -1,128 +1,328 @@
+"""Constrained decoding: only tokens that keep the output valid survive."""
 
-"""Module responsible for validating generated function calls."""
+import re
+from typing import Any, Protocol
 
-from src.validator import FunctionDefinition
+import numpy as np
+from pydantic import BaseModel, ConfigDict, PrivateAttr
+
+from src.llm_handler import LLMHandler
+from src.vocabulary import Vocabulary
+
+_ESCAPABLE = '"\\/bfnrt'
+_INT = r"(?:0|[1-9][0-9]*)"
+# Characters that can follow a finished number in JSON.
+_NUMBER_ENDS = ",} \n\t\r]"
 
 
-class ConstrainedDecoder:
-    """Validate generated function calls against available definitions."""
+class DecodingError(Exception):
+    """Raised when no token can continue the output validly."""
 
-    def __init__(
-        self,
-        function_definitions: list[FunctionDefinition],
-    ) -> None:
+
+class Constraint(Protocol):
+    """Rules describing which tokens are valid at each step."""
+
+    def allowed_ids(self, text: str) -> np.ndarray:
+        """Return the IDs of tokens allowed after ``text``."""
+
+    def closing_text(self, text: str, token: str) -> str | None:
+        """Check whether ``token`` closes the field.
+
+        Returns None if it does not. Otherwise returns the start of the
+        token that still belongs to the field (maybe "").
         """
-        Initialize the decoder with available function definitions.
 
-        Args:
-            function_definitions: Validated function definitions.
-        """
-        if not function_definitions:
-            raise ValueError(
-                "At least one function definition is required."
-            )
+    def forced_rest(self, text: str) -> str:
+        """Return text that is certain to follow ``text`` (maybe "")."""
 
-        self.function_definitions = function_definitions
+    def is_done(self, text: str) -> bool:
+        """Tell whether ``text`` cannot be extended any further."""
 
-        self.function_names = {
-            definition.name
-            for definition in function_definitions
+
+def mask_logits(
+    logits: np.ndarray, allowed: np.ndarray
+) -> np.ndarray:
+    """Set the logit of every token outside ``allowed`` to -inf."""
+    masked = np.full(logits.shape, -np.inf, dtype=np.float64)
+    masked[allowed] = logits[allowed]
+    return masked
+
+
+def _ids_for_texts(vocab: Vocabulary, wanted: set[str]) -> np.ndarray:
+    """Return the IDs of tokens whose text is exactly in ``wanted``."""
+    found = [
+        token_id
+        for char in {text[0] for text in wanted if text}
+        for token_id in vocab.by_first_char.get(char, [])
+        if vocab.text_of(token_id) in wanted
+    ]
+    return np.array(found, dtype=np.int64)
+
+
+class ChoiceConstraint(BaseModel):
+    """Output must be one of a fixed set of strings."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    vocab: Vocabulary
+    options: list[str]
+    quoted: bool = True
+
+    def allowed_ids(self, text: str) -> np.ndarray:
+        """Tokens that extend ``text`` toward an option or close it."""
+        nexts = {
+            option[len(text)]
+            for option in self.options
+            if option.startswith(text) and len(option) > len(text)
         }
+        if self.quoted:
+            nexts.add('"')
+        found: list[int] = []
+        for char in nexts:
+            for token_id in self.vocab.by_first_char.get(char, []):
+                token = self.vocab.text_of(token_id)
+                candidate = text + token
+                if self.closing_text(text, token) is not None or any(
+                    o.startswith(candidate) for o in self.options
+                ):
+                    found.append(token_id)
+        return np.array(sorted(found), dtype=np.int64)
 
-    def is_valid_function_name(self, name: str) -> bool:
+    def forced_rest(self, text: str) -> str:
+        """Return the end of the name once only one option remains.
+
+        Nothing is forced while several options are possible, so the
+        model picks between them with its own natural tokens.
         """
-        Check whether a function name is defined.
+        matches = [o for o in self.options if o.startswith(text)]
+        if len(matches) != 1:
+            return ""
+        return matches[0][len(text):]
 
-        Args:
-            name: Function name to check.
-
-        Returns:
-            True if the function exists, otherwise False.
-        """
-        return name in self.function_names
-
-    def is_valid_parameters(
-        self,
-        function_name: str,
-        parameters: dict[str, object],
-    ) -> bool:
-        """
-        Check whether parameters match a function definition.
-
-        Args:
-            function_name: Name of the function.
-            parameters: Parameters supplied to the function.
-
-        Returns:
-            True if all parameter names and types are valid.
-        """
-        definition = next(
-            (
-                item
-                for item in self.function_definitions
-                if item.name == function_name
-            ),
-            None,
+    def is_done(self, text: str) -> bool:
+        """Done when ``text`` is an option that nothing extends."""
+        if text not in self.options:
+            return False
+        return not any(
+            o.startswith(text) and len(o) > len(text)
+            for o in self.options
         )
 
-        if definition is None:
-            return False
+    def closing_text(self, text: str, token: str) -> str | None:
+        """A quote closes the field if the text before it is an option."""
+        if not self.quoted or '"' not in token:
+            return None
+        head = token.split('"', 1)[0]
+        return head if text + head in self.options else None
 
-        # Check that all required parameters exist
-        # and that no extra parameters were provided.
-        if set(parameters) != set(definition.parameters):
-            return False
 
-        for name, parameter_definition in definition.parameters.items():
-            value = parameters[name]
+class StringConstraint(BaseModel):
+    """Output must be the body of a valid JSON string."""
 
-            if parameter_definition.type == "number":
-                # bool is a subclass of int in Python,
-                # so we must explicitly reject it.
-                if isinstance(value, bool) or not isinstance(
-                    value, (int, float)
-                ):
-                    return False
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
-            elif parameter_definition.type == "string":
-                if not isinstance(value, str):
-                    return False
+    vocab: Vocabulary
+    max_length: int = 256
+    _base: Any = PrivateAttr(default=None)
 
-        return True
+    def _base_mask(self) -> np.ndarray:
+        """Mask valid outside an escape; computed once and cached."""
+        if self._base is None:
+            mask = self.vocab.plain_mask.copy()
+            for token_id in self.vocab.special_ids:
+                token = self.vocab.text_of(token_id)
+                mask[token_id] = self._scan(token, False)[0]
+            self._base = mask
+        return np.asarray(self._base)
 
-    def is_valid_function_call(
-        self,
-        function_call: dict[str, object],
-    ) -> bool:
-        """
-        Validate a complete generated function call.
+    @staticmethod
+    def _in_escape(text: str) -> bool:
+        """Tell whether ``text`` ends in an unfinished backslash."""
+        count = len(text) - len(text.rstrip("\\"))
+        return count % 2 == 1
+
+    @staticmethod
+    def _scan(token: str, pending: bool) -> tuple[bool, int | None]:
+        """Read a token as part of a JSON string.
 
         Args:
-            function_call: Generated function call.
+            token: Token text.
+            pending: True if a backslash is waiting for its character.
 
         Returns:
-            True if the function call has the correct structure,
-            function name, and parameters.
+            Whether the token is usable, and the position of the closing
+            quote if the token contains one. Anything after that quote
+            is ignored because the caller writes the JSON structure.
         """
-        # A function call must contain exactly these two keys.
-        if set(function_call) != {"name", "parameters"}:
-            return False
+        for index, char in enumerate(token):
+            if ord(char) < 32 or ord(char) == 127:
+                return False, None
+            if pending:
+                if char not in _ESCAPABLE:
+                    return False, None
+                pending = False
+            elif char == "\\":
+                pending = True
+            elif char == '"':
+                return True, index
+        return True, None
 
-        name = function_call["name"]
-        parameters = function_call["parameters"]
+    def allowed_ids(self, text: str) -> np.ndarray:
+        """Tokens that keep ``text`` a valid JSON string body."""
+        pending = self._in_escape(text)
+        if len(text) >= self.max_length and not pending:
+            return _ids_for_texts(self.vocab, {'"'})
 
-        if not isinstance(name, str):
-            return False
+        if not pending:
+            return np.flatnonzero(self._base_mask())
 
-        if not isinstance(parameters, dict):
-            return False
+        found = [
+            token_id
+            for char in _ESCAPABLE
+            for token_id in self.vocab.by_first_char.get(char, [])
+            if self._scan(self.vocab.text_of(token_id), True)[0]
+        ]
+        return np.array(sorted(found), dtype=np.int64)
 
-        # Check that the function exists.
-        if not self.is_valid_function_name(name):
-            return False
+    def forced_rest(self, text: str) -> str:
+        """A free string has no forced text."""
+        return ""
 
-        # Check that its parameters match the definition.
-        if not all(isinstance(key, str) for key in parameters):
-            return False
+    def is_done(self, text: str) -> bool:
+        """A string only ends with a closing quote."""
+        return False
 
-        return self.is_valid_parameters(name, parameters)
+    def closing_text(self, text: str, token: str) -> str | None:
+        """An unescaped quote anywhere in the token closes the string."""
+        valid, quote = self._scan(token, self._in_escape(text))
+        if not valid or quote is None:
+            return None
+        return token[:quote]
+
+
+class NumberConstraint(BaseModel):
+    """Output must be a JSON number, closed by a delimiter token."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    vocab: Vocabulary
+    integer_only: bool = False
+    max_length: int = 24
+
+    def _prefix_ok(self, text: str) -> bool:
+        """Tell whether ``text`` can still become a valid number."""
+        if self.integer_only:
+            pattern = rf"^(?:-|-?{_INT})?$"
+        else:
+            pattern = rf"^(?:-|-?{_INT}(?:\.[0-9]*)?)?$"
+        return re.match(pattern, text) is not None
+
+    def _complete(self, text: str) -> bool:
+        """Tell whether ``text`` is already a full number."""
+        if self.integer_only:
+            pattern = rf"^-?{_INT}$"
+        else:
+            pattern = rf"^-?{_INT}(?:\.[0-9]+)?$"
+        return re.match(pattern, text) is not None
+
+    def allowed_ids(self, text: str) -> np.ndarray:
+        """Digit tokens that extend the number, or the delimiter."""
+        complete = self._complete(text)
+        found: list[int] = []
+        if not (complete and len(text) >= self.max_length):
+            found = [
+                token_id
+                for token_id in self.vocab.number_ids
+                if self._prefix_ok(text + self.vocab.text_of(token_id))
+            ]
+        if complete:
+            for char in _NUMBER_ENDS:
+                found.extend(self.vocab.by_first_char.get(char, []))
+        return np.array(sorted(found), dtype=np.int64)
+
+    def forced_rest(self, text: str) -> str:
+        """A number has no forced text."""
+        return ""
+
+    def is_done(self, text: str) -> bool:
+        """A number only ends with its delimiter."""
+        return False
+
+    def closing_text(self, text: str, token: str) -> str | None:
+        """A delimiter closes a number that is already complete."""
+        if token and token[0] in _NUMBER_ENDS and self._complete(text):
+            return ""
+        return None
+
+
+class DecodeResult(BaseModel):
+    """Outcome of decoding one field."""
+
+    text: str
+    token_ids: list[int]
+
+
+def decode_field(
+    llm: LLMHandler,
+    context_ids: list[int],
+    constraint: Constraint,
+    vocab: Vocabulary,
+) -> DecodeResult:
+    """Generate one field token by token under a constraint.
+
+    The closing delimiter (quote, comma or brace) is never part of
+    the result: the caller writes it as part of the JSON template.
+
+    Args:
+        llm: Language model wrapper.
+        context_ids: Token IDs already in the context.
+        constraint: Rules for the tokens of this field.
+        vocab: Token vocabulary.
+
+    Returns:
+        The generated text and the token IDs that were generated.
+
+    Raises:
+        DecodingError: If no token is allowed at some step.
+    """
+    ids = list(context_ids)
+    added: list[int] = []
+    text = ""
+
+    for _ in range(2048):
+        rest = constraint.forced_rest(text)
+        if rest:
+            # Only one continuation exists: no model call needed.
+            forced = llm.encode(rest)
+            added.extend(forced)
+            ids.extend(forced)
+            text += rest
+            continue
+        if constraint.is_done(text):
+            return DecodeResult(text=text, token_ids=added)
+
+        allowed = constraint.allowed_ids(text)
+        if allowed.size == 0:
+            raise DecodingError("No valid token can continue the output.")
+
+        if allowed.size == 1:
+            best = int(allowed[0])
+        else:
+            logits = llm.get_logits(ids)
+            masked = mask_logits(logits, allowed[allowed < logits.size])
+            best = int(np.argmax(masked))
+            if masked[best] == -np.inf:
+                raise DecodingError("Every valid token is out of range.")
+
+        token = vocab.text_of(best)
+        tail = constraint.closing_text(text, token)
+        if tail is not None:
+            if tail:
+                added.extend(llm.encode(tail))
+                text += tail
+            return DecodeResult(text=text, token_ids=added)
+        ids.append(best)
+        added.append(best)
+        text += token
+
+    raise DecodingError("Field generation did not terminate.")

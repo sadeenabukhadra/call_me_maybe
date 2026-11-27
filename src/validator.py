@@ -1,71 +1,80 @@
-
-"""Module responsible for validating input data."""
+"""Module responsible for validating input data and results."""
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter
+
+ParamType = Literal["number", "integer", "string", "boolean"]
 
 
-class TestCase(BaseModel):
-    """Represent and validate a function calling test case."""
+class PromptRequest(BaseModel):
+    """A natural-language request to translate into a function call."""
 
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    prompt: str = Field(min_length=1)
+    prompt: str
 
 
 class ParameterDefinition(BaseModel):
-    """Represent a function parameter definition."""
+    """Type of one function parameter."""
 
-    type: Literal["number", "string"]
+    type: ParamType
 
 
 class ReturnDefinition(BaseModel):
-    """Represent a function return definition."""
+    """Type of a function return value."""
 
-    type: Literal["number", "string"]
+    type: str
 
 
 class FunctionDefinition(BaseModel):
-    """Represent and validate a function definition."""
+    """A callable function the model may select."""
 
     name: str = Field(min_length=1)
-    description: str = Field(min_length=1)
+    description: str = ""
     parameters: dict[str, ParameterDefinition]
     returns: ReturnDefinition
 
 
-def validate_test_cases(data: Any) -> list[TestCase]:
-    """
-    Validate a list of function calling test cases.
+class FunctionCallResult(BaseModel):
+    """One entry of the output file."""
+
+    prompt: str
+    name: str
+    parameters: dict[str, Any]
+
+
+def validate_prompts(data: Any) -> list[PromptRequest]:
+    """Validate the list of prompts.
 
     Args:
-        data: Raw test case data loaded from a JSON file.
+        data: Raw JSON data (must be a list of objects with "prompt").
 
     Returns:
-        A list of validated TestCase objects.
+        Validated prompts.
 
     Raises:
-        ValidationError: If the data does not match the expected structure.
+        ValidationError: If the structure is wrong.
     """
-    adapter = TypeAdapter(list[TestCase])
-    return adapter.validate_python(data)
+    return TypeAdapter(list[PromptRequest]).validate_python(data)
 
 
 def validate_function_definitions(
-    data: Any
+    data: Any,
 ) -> list[FunctionDefinition]:
-    """
-    Validate a list of function definitions.
-
-    Args:
-        data: Raw function definitions loaded from a JSON file.
-
-    Returns:
-        A list of validated FunctionDefinition objects.
+    """Validate the function definitions.
 
     Raises:
-        ValidationError: If the data does not match the expected structure.
+        ValidationError: If the structure is wrong.
+        ValueError: If the list is empty or names are duplicated.
     """
-    adapter = TypeAdapter(list[FunctionDefinition])
-    return adapter.validate_python(data)
+    definitions = TypeAdapter(
+        list[FunctionDefinition]
+    ).validate_python(data)
+
+    if not definitions:
+        raise ValueError("No function definition provided.")
+
+    names = [item.name for item in definitions]
+    if len(names) != len(set(names)):
+        raise ValueError("Function names must be unique.")
+
+    return definitions
