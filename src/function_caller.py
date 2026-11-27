@@ -1,6 +1,8 @@
 """Turn a prompt into a function call with constrained decoding."""
 
 import json
+import math
+import re
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
@@ -9,6 +11,8 @@ from src.constrained_decoder import (
     ChoiceConstraint,
     Constraint,
     DecodingError,
+    LiteralStringConstraint,
+    NoCallError,
     NumberConstraint,
     StringConstraint,
     decode_field,
@@ -19,6 +23,7 @@ from src.validator import (
     FunctionCallResult,
     FunctionDefinition,
     ParameterDefinition,
+    validate_arguments,
 )
 from src.vocabulary import Vocabulary
 
@@ -36,6 +41,7 @@ class FunctionCaller(BaseModel):
         self,
         parameter: ParameterDefinition,
         request: str,
+        candidates: list[str] | None = None,
     ) -> Constraint:
         """Pick the constraint that matches a parameter type."""
         if parameter.type == "string":
@@ -50,9 +56,12 @@ class FunctionCaller(BaseModel):
                 options=["true", "false"],
                 quoted=False,
             )
+        if candidates is not None and parameter.type == "integer":
+            candidates = [value for value in candidates if "." not in value]
         return NumberConstraint(
             vocab=self.vocab,
             integer_only=parameter.type == "integer",
+            candidates=candidates,
         )
 
     @staticmethod
@@ -64,7 +73,13 @@ class FunctionCaller(BaseModel):
             return text == "true"
         if parameter.type == "integer":
             return int(text)
-        return float(text)
+        value = json.loads(text)
+        if isinstance(value, int) and abs(value) > 2**53:
+            return value
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("Non-finite number")
+        return number
 
     def _extend(self, ids: list[int], text: str) -> None:
         """Append fixed template text to the context."""
@@ -84,31 +99,63 @@ class FunctionCaller(BaseModel):
             DecodingError: If constrained decoding cannot continue.
             ValueError: If a generated value cannot be converted.
         """
+        if not request.strip():
+            raise NoCallError("Empty request: no call")
         ids = self.llm.encode(build_prompt(request, self.definitions))
         self._extend(ids, '{"name": "')
 
         name_constraint = ChoiceConstraint(
             vocab=self.vocab,
-            options=[item.name for item in self.definitions],
+            options=["", *(item.name for item in self.definitions)],
         )
         chosen = decode_field(self.llm, ids, name_constraint, self.vocab)
         ids.extend(chosen.token_ids)
         name = chosen.text
+        if not name:
+            raise NoCallError("Model rejected request: no call")
 
         definition = next(
             item for item in self.definitions if item.name == name
         )
         self._extend(ids, '", "parameters": {')
 
+        # For numeric-only schemas, values must come from explicit literals.
+        # This restricts argument decoding, never function selection.
+        candidates: list[str] | None = None
+        if definition.parameters and all(
+            p.type in {"number", "integer"}
+            for p in definition.parameters.values()
+        ):
+            candidates = numeric_literals(request)
+            if len(candidates) != len(definition.parameters):
+                raise NoCallError("Missing or extra numeric arguments")
+            required_integers = sum(
+                p.type == "integer"
+                for p in definition.parameters.values()
+            )
+            available_integers = sum("." not in v for v in candidates)
+            if available_integers < required_integers:
+                raise NoCallError("Missing valid integer arguments")
+
         values: dict[str, Any] = {}
         items = list(definition.parameters.items())
         for index, (key, parameter) in enumerate(items):
             is_last = index == len(items) - 1
             opening = '"' if parameter.type == "string" else ""
-            self._extend(ids, f'"{key}": {opening}')
-            constraint = self._constraint_for(parameter, request)
+            self._extend(ids, f'{json.dumps(key)}: {opening}')
+            constraint = self._constraint_for(
+                parameter, request, candidates
+            )
+            if len(items) == 1 and parameter.type == "string":
+                literals = quoted_literals(request)
+                if literals:
+                    constraint = LiteralStringConstraint(
+                        vocab=self.vocab, options=literals
+                    )
             field = decode_field(self.llm, ids, constraint, self.vocab)
             ids.extend(field.token_ids)
+            if candidates is not None:
+                candidates.remove(field.text)
             try:
                 values[key] = self._convert(field.text, parameter)
             except (ValueError, json.JSONDecodeError) as error:
@@ -120,6 +167,32 @@ class FunctionCaller(BaseModel):
             if not is_last:
                 self._extend(ids, ", ")
 
+        validate_arguments(definition, values)
         return FunctionCallResult(
             prompt=request, name=name, parameters=values
         )
+
+
+def numeric_literals(request: str) -> list[str]:
+    """Find explicit JSON decimal literals, excluding malformed fragments.
+
+    This is a lexical argument constraint, not an intent classifier.
+    """
+    pattern = r"(?<![\w.+-])(?<![0-9],)-?(?:0|[1-9][0-9]*)"
+    pattern += r"(?:\.[0-9]+)?"
+    pattern += r"(?![\w+-]|[.,][0-9])"
+    return re.findall(pattern, request)
+
+
+def quoted_literals(request: str) -> list[str]:
+    """Expose exact quoted text as JSON-compatible candidate values."""
+    values: set[str] = set()
+    for start in re.finditer(r"(?<!\w)[\"']", request):
+        quote = start.group()
+        for end in re.finditer(re.escape(quote) + r"(?!\w)",
+                               request[start.end():]):
+            values.add(request[start.end():start.end() + end.start()])
+    return sorted({
+        json.dumps(value, ensure_ascii=ascii_only)[1:-1]
+        for value in values for ascii_only in (True, False)
+    })

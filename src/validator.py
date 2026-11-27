@@ -1,5 +1,6 @@
 """Module responsible for validating input data and results."""
 
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter
@@ -78,3 +79,23 @@ def validate_function_definitions(
         raise ValueError("Function names must be unique.")
 
     return definitions
+
+
+def validate_arguments(
+    definition: FunctionDefinition, values: dict[str, Any]
+) -> None:
+    """Reject missing, extra, incorrectly typed or non-finite values."""
+    if values.keys() != definition.parameters.keys():
+        raise ValueError("Arguments do not match the function schema")
+    for key, parameter in definition.parameters.items():
+        value = values[key]
+        kind = parameter.type
+        valid = (
+            (kind == "string" and type(value) is str)
+            or (kind == "boolean" and type(value) is bool)
+            or (kind == "integer" and type(value) is int)
+            or (kind == "number" and (type(value) is int or
+                (type(value) is float and math.isfinite(value))))
+        )
+        if not valid:
+            raise ValueError(f"Invalid argument type for {key}: {kind}")

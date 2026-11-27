@@ -19,6 +19,10 @@ class DecodingError(Exception):
     """Raised when no token can continue the output validly."""
 
 
+class NoCallError(DecodingError):
+    """Raised when a request has no valid function call."""
+
+
 class Constraint(Protocol):
     """Rules describing which tokens are valid at each step."""
 
@@ -116,6 +120,23 @@ class ChoiceConstraint(BaseModel):
         return head if text + head in self.options else None
 
 
+class LiteralStringConstraint(ChoiceConstraint):
+    """Constrain explicit quoted strings to their JSON-escaped bodies."""
+
+    def forced_rest(self, text: str) -> str:
+        """Let the model choose between valid literal token sequences."""
+        return ""
+
+    def closing_text(self, text: str, token: str) -> str | None:
+        """Close only after a full candidate, including escaped quotes."""
+        for option in self.options:
+            if option.startswith(text):
+                rest = option[len(text):]
+                if token.startswith(rest + '"'):
+                    return rest
+        return None
+
+
 class StringConstraint(BaseModel):
     """Output must be the body of a valid JSON string."""
 
@@ -207,7 +228,8 @@ class NumberConstraint(BaseModel):
 
     vocab: Vocabulary
     integer_only: bool = False
-    max_length: int = 24
+    max_length: int = 128
+    candidates: list[str] | None = None
 
     def _prefix_ok(self, text: str) -> bool:
         """Tell whether ``text`` can still become a valid number."""
@@ -215,7 +237,10 @@ class NumberConstraint(BaseModel):
             pattern = rf"^(?:-|-?{_INT})?$"
         else:
             pattern = rf"^(?:-|-?{_INT}(?:\.[0-9]*)?)?$"
-        return re.match(pattern, text) is not None
+        return re.fullmatch(pattern, text) is not None and (
+            self.candidates is None
+            or any(value.startswith(text) for value in self.candidates)
+        )
 
     def _complete(self, text: str) -> bool:
         """Tell whether ``text`` is already a full number."""
@@ -223,7 +248,9 @@ class NumberConstraint(BaseModel):
             pattern = rf"^-?{_INT}$"
         else:
             pattern = rf"^-?{_INT}(?:\.[0-9]+)?$"
-        return re.match(pattern, text) is not None
+        return re.fullmatch(pattern, text) is not None and (
+            self.candidates is None or text in self.candidates
+        )
 
     def allowed_ids(self, text: str) -> np.ndarray:
         """Digit tokens that extend the number, or the delimiter."""
@@ -305,14 +332,15 @@ def decode_field(
         if allowed.size == 0:
             raise DecodingError("No valid token can continue the output.")
 
-        if allowed.size == 1:
-            best = int(allowed[0])
-        else:
-            logits = llm.get_logits(ids)
-            masked = mask_logits(logits, allowed[allowed < logits.size])
-            best = int(np.argmax(masked))
-            if masked[best] == -np.inf:
-                raise DecodingError("Every valid token is out of range.")
+        logits = llm.get_logits(ids)
+        if logits.ndim != 1 or not logits.size:
+            raise DecodingError("Invalid logits shape.")
+        eligible = allowed[(allowed >= 0) & (allowed < logits.size)]
+        eligible = eligible[np.isfinite(logits[eligible])]
+        if not eligible.size:
+            raise DecodingError("No finite score for an allowed token.")
+        masked = mask_logits(logits, eligible)
+        best = int(np.argmax(masked))
 
         token = vocab.text_of(best)
         tail = constraint.closing_text(text, token)

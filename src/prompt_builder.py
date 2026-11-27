@@ -4,7 +4,15 @@ from src.validator import FunctionDefinition
 
 _RULES = (
     "You translate a user request into a function call.\n"
-    "Choose the function whose description matches the request.\n"
+    "Choose exactly one function only if its description matches the "
+    "request and every required argument is explicitly supplied or "
+    "unambiguously implied by the request.\n"
+    'Otherwise output {"name": "", "parameters": {}}.\n'
+    "Reject unsupported operations, unrelated requests, incomplete, "
+    "ambiguous or extra arguments, and wrong types. Never guess. "
+    "For numeric parameters require explicit numeric literals.\n"
+    "Preserve argument order according to the meaning of the request. "
+    "Do not calculate the result. Escape JSON quotes and backslashes.\n"
     "Copy argument values exactly from the request, without the quotes "
     "that surround them.\n"
     "A regex argument is only the pattern: [0-9]+ for numbers, "

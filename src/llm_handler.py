@@ -3,7 +3,6 @@
 from typing import Any
 
 import numpy as np
-from llm_sdk import Small_LLM_Model
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 
 
@@ -17,6 +16,8 @@ class LLMHandler(BaseModel):
 
     def model_post_init(self, __context: Any) -> None:
         """Load the model once the fields are validated."""
+        from llm_sdk import Small_LLM_Model
+
         self._model = Small_LLM_Model(self.model_name)
 
     def vocab_path(self) -> str:

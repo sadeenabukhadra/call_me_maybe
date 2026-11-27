@@ -39,3 +39,7 @@ data/output/*
 
 # Logs
 *.log
+
+# Independent local tests and explicitly requested generated output
+tests/
+data/input/function_calls.json

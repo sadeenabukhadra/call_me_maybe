@@ -1,4 +1,4 @@
-*This project has been created as part of the 42 curriculum by sabu-kha.*
+*This activity has been created as part of the 42 curriculum by sabu-kha.*
 
 # call me maybe
 
@@ -83,7 +83,7 @@ therefore ends on any token that starts the delimiter:
 - a number ends on a token beginning with `,`, `}`, `]` or whitespace, only
   if the number is already complete.
 
-Numbers are limited to about 24 characters and strings to a length based on
+Numbers are limited to about 128 characters and strings to a length based on
 the request, so generation always stops.
 
 ## Design decisions
@@ -158,3 +158,34 @@ This shows the format of the output; values depend on the model.
 An AI assistant (Claude) was used to find why the wrong functions were being
 chosen, to change the name selection, field endings, prompt and lint setup,
 to test the decoder with a stand-in model, and to write this README.
+
+### Robustness update
+
+Function selection still uses Qwen logits; the internal empty name permits
+rejection. No-call prompts are omitted from the output array, following the
+original implementation; the subject does not specify a no-call sentinel.
+For all-numeric signatures, explicit decimal literals constrain argument
+values after model-based function selection, and missing/extra literals
+are rejected. Single-string signatures can use escaped quoted source spans
+as decoding candidates. Final argument names and types are checked strictly.
+Large integral values are preserved as Python integers when necessary.
+
+Additional tests (not part of the graded submission):
+
+```bash
+uv sync
+uv run --with pytest python -m pytest -q
+uv run python -m tests.accuracy.run_accuracy
+```
+
+The accuracy runner records actual outputs, explicit rejections, failures,
+and startup errors in `tests/accuracy/report.json`. Its positive-only
+function and argument metrics exclude negative requests, which are scored
+separately. A missing model produces null metrics, not a passing score.
+The latest local run used scripted logits: 123 passed and one expected
+failure. Actual Qwen accuracy and runtime remain unverified. Free-form
+string generation still cannot emit characters requiring split UTF-8 tokens;
+quoted literal candidates can instead use JSON Unicode escapes. Scientific
+notation, grouped numbers, and unrelated numeric literals are not supported
+by the strict numeric grounding policy. Decimal values use Python floats.
+ChatGPT assisted with robustness changes and independent regression tests.

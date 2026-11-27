@@ -5,4 +5,5 @@ exclude =
     .mypy_cache,
     .venv,
     venv,
-    llm_sdk
+    llm_sdk,
+    tests
