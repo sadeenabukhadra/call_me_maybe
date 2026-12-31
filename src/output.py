@@ -22,9 +22,13 @@ def save_results(
     """
     path = Path(output_path)
 
+    # A lone surrogate is not valid UTF-8: "backslashreplace" writes it as
+    # \udXXX, which is its valid JSON escape.
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    with path.open("w", encoding="utf-8") as file:
+    with path.open(
+        "w", encoding="utf-8", errors="backslashreplace"
+    ) as file:
         json.dump(
             results,
             file,

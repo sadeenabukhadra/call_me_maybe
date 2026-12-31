@@ -37,6 +37,9 @@ def load_json_file(file_path: str | Path) -> Any:
             f"Invalid JSON in {path}: {error}"
         ) from error
 
+    except RecursionError:
+        raise ValueError(f"JSON is nested too deeply in {path}") from None
+
     except UnicodeDecodeError as error:
         raise ValueError(
             f"Invalid text encoding in {path}: {error}"

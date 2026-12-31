@@ -5,6 +5,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter
 
+# Name the model picks when nothing fits; written as "" in the output.
+NO_CALL = "no_function"
+
 ParamType = Literal["number", "integer", "string", "boolean"]
 
 
@@ -55,7 +58,10 @@ def validate_prompts(data: Any) -> list[PromptRequest]:
     Raises:
         ValidationError: If the structure is wrong.
     """
-    return TypeAdapter(list[PromptRequest]).validate_python(data)
+    prompts: list[PromptRequest] = TypeAdapter(
+        list[PromptRequest]
+    ).validate_python(data)
+    return prompts
 
 
 def validate_function_definitions(
@@ -67,7 +73,7 @@ def validate_function_definitions(
         ValidationError: If the structure is wrong.
         ValueError: If the list is empty or names are duplicated.
     """
-    definitions = TypeAdapter(
+    definitions: list[FunctionDefinition] = TypeAdapter(
         list[FunctionDefinition]
     ).validate_python(data)
 
@@ -77,6 +83,8 @@ def validate_function_definitions(
     names = [item.name for item in definitions]
     if len(names) != len(set(names)):
         raise ValueError("Function names must be unique.")
+    if NO_CALL in names:
+        raise ValueError(f"The function name '{NO_CALL}' is reserved.")
 
     return definitions
 

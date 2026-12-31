@@ -20,6 +20,7 @@ from src.constrained_decoder import (
 from src.llm_handler import LLMHandler
 from src.prompt_builder import build_prompt
 from src.validator import (
+    NO_CALL,
     FunctionCallResult,
     FunctionDefinition,
     ParameterDefinition,
@@ -58,10 +59,11 @@ class FunctionCaller(BaseModel):
             )
         if candidates is not None and parameter.type == "integer":
             candidates = [value for value in candidates if "." not in value]
+        # An empty list would block every token, so it means "no limit".
         return NumberConstraint(
             vocab=self.vocab,
             integer_only=parameter.type == "integer",
-            candidates=candidates,
+            candidates=candidates or None,
         )
 
     @staticmethod
@@ -106,18 +108,20 @@ class FunctionCaller(BaseModel):
 
         name_constraint = ChoiceConstraint(
             vocab=self.vocab,
-            options=["", *(item.name for item in self.definitions)],
+            options=[NO_CALL, *(item.name for item in self.definitions)],
         )
         chosen = decode_field(self.llm, ids, name_constraint, self.vocab)
         ids.extend(chosen.token_ids)
         name = chosen.text
-        if not name:
+        if name == NO_CALL:
             raise NoCallError("Model rejected request: no call")
 
         definition = next(
             item for item in self.definitions if item.name == name
         )
-        self._extend(ids, '", "parameters": {')
+        # Fixed text is joined before encoding, so that the model sees the
+        # same tokens as in ordinary JSON.
+        before = '", "parameters": {'
 
         # For numeric-only schemas, values must come from explicit literals.
         # This restricts argument decoding, never function selection.
@@ -127,22 +131,17 @@ class FunctionCaller(BaseModel):
             for p in definition.parameters.values()
         ):
             candidates = numeric_literals(request)
-            if len(candidates) != len(definition.parameters):
-                raise NoCallError("Missing or extra numeric arguments")
-            required_integers = sum(
-                p.type == "integer"
-                for p in definition.parameters.values()
-            )
-            available_integers = sum("." not in v for v in candidates)
-            if available_integers < required_integers:
-                raise NoCallError("Missing valid integer arguments")
+            if len(candidates) < len(definition.parameters):
+                # A number is written in words ("sixteen"): any valid
+                # number is allowed and the model reads it.
+                candidates = None
 
         values: dict[str, Any] = {}
         items = list(definition.parameters.items())
         for index, (key, parameter) in enumerate(items):
-            is_last = index == len(items) - 1
-            opening = '"' if parameter.type == "string" else ""
-            self._extend(ids, f'{json.dumps(key)}: {opening}')
+            separator = ", " if index else ""
+            self._extend(ids, f'{before}{separator}{json.dumps(key)}:')
+            quote = '"' if parameter.type == "string" else ""
             constraint = self._constraint_for(
                 parameter, request, candidates
             )
@@ -152,9 +151,10 @@ class FunctionCaller(BaseModel):
                     constraint = LiteralStringConstraint(
                         vocab=self.vocab, options=literals
                     )
-            field = decode_field(self.llm, ids, constraint, self.vocab)
+            field = decode_field(self.llm, ids, constraint, self.vocab,
+                                 opening=" " + quote)
             ids.extend(field.token_ids)
-            if candidates is not None:
+            if candidates and field.text in candidates:
                 candidates.remove(field.text)
             try:
                 values[key] = self._convert(field.text, parameter)
@@ -162,10 +162,7 @@ class FunctionCaller(BaseModel):
                 raise DecodingError(
                     f"Invalid value for '{key}': {error}"
                 ) from error
-            if parameter.type == "string":
-                self._extend(ids, '"')
-            if not is_last:
-                self._extend(ids, ", ")
+            before = quote
 
         validate_arguments(definition, values)
         return FunctionCallResult(
@@ -174,14 +171,22 @@ class FunctionCaller(BaseModel):
 
 
 def numeric_literals(request: str) -> list[str]:
-    """Find explicit JSON decimal literals, excluding malformed fragments.
+    """List the numbers written in digits, in JSON form.
 
-    This is a lexical argument constraint, not an intent classifier.
+    ``1,000`` becomes ``1000``, ``+5`` becomes ``5`` and ``007`` becomes
+    ``7``. This limits argument values; it never chooses the function.
     """
-    pattern = r"(?<![\w.+-])(?<![0-9],)-?(?:0|[1-9][0-9]*)"
-    pattern += r"(?:\.[0-9]+)?"
-    pattern += r"(?![\w+-]|[.,][0-9])"
-    return re.findall(pattern, request)
+    pattern = (
+        r"(?<![\w.,])([+-]?)"                    # sign
+        r"([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"     # 1,000 or 1000
+        r"(\.[0-9]+)?"                           # decimals
+        r"(?!\w|[.,][0-9])"                      # end of the number
+    )
+    found = []
+    for sign, whole, decimals in re.findall(pattern, request):
+        digits = whole.replace(",", "").lstrip("0") or "0"
+        found.append(("-" if sign == "-" else "") + digits + decimals)
+    return found
 
 
 def quoted_literals(request: str) -> list[str]:

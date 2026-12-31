@@ -12,6 +12,7 @@ from src.llm_handler import LLMHandler
 from src.output import save_results
 from src.parser import load_input_files
 from src.validator import (
+    FunctionCallResult,
     validate_function_definitions,
     validate_prompts,
 )
@@ -53,8 +54,13 @@ def main() -> int:
     failed = 0
     rejected = 0
     for index, item in enumerate(prompts, start=1):
+        # Every prompt keeps its place: no call means an empty name.
+        no_call = FunctionCallResult(
+            prompt=item.prompt, name="", parameters={}
+        )
         if not item.prompt.strip():
-            print(f"[{index}/{len(prompts)}] Skipped: empty prompt")
+            print(f"[{index}/{len(prompts)}] No call: empty prompt")
+            results.append(no_call.model_dump())
             rejected += 1
             continue
         started = time.monotonic()
@@ -62,6 +68,7 @@ def main() -> int:
             call = caller.call(item.prompt)
         except NoCallError as error:
             print(f"[{index}/{len(prompts)}] Rejected: {error}")
+            results.append(no_call.model_dump())
             rejected += 1
             continue
         except Exception as error:
@@ -69,6 +76,7 @@ def main() -> int:
                 f"[{index}/{len(prompts)}] Failed: "
                 f"{type(error).__name__}: {error}", file=sys.stderr
             )
+            results.append(no_call.model_dump())
             failed += 1
             continue
         results.append(call.model_dump())

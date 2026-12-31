@@ -1,13 +1,13 @@
 """Constrained decoding: only tokens that keep the output valid survive."""
 
 import re
-from typing import Any, Protocol
+from typing import Any
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 
 from src.llm_handler import LLMHandler
-from src.vocabulary import Vocabulary
+from src.vocabulary import Vocabulary, is_partial, join_text
 
 _ESCAPABLE = '"\\/bfnrt'
 _INT = r"(?:0|[1-9][0-9]*)"
@@ -23,11 +23,34 @@ class NoCallError(DecodingError):
     """Raised when a request has no valid function call."""
 
 
-class Constraint(Protocol):
+class Constraint(BaseModel):
     """Rules describing which tokens are valid at each step."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    vocab: Vocabulary
 
     def allowed_ids(self, text: str) -> np.ndarray:
         """Return the IDs of tokens allowed after ``text``."""
+        raise NotImplementedError
+
+    def can_start(self, text: str) -> bool:
+        """Tell whether a field may begin with ``text``."""
+        raise NotImplementedError
+
+    def opening_ids(self, opening: str) -> np.ndarray:
+        """Tokens that write ``opening`` and maybe the first characters.
+
+        The tokenizer joins ``"`` and ``[`` into one token. Writing the
+        quote alone would make the model believe no ``[`` follows, so the
+        model picks the token that holds the quote itself.
+        """
+        return np.array([
+            token_id
+            for token_id in self.vocab.by_first_char.get(opening[0], [])
+            if self.vocab.text_of(token_id).startswith(opening)
+            and self.can_start(self.vocab.text_of(token_id)[len(opening):])
+        ], dtype=np.int64)
 
     def closing_text(self, text: str, token: str) -> str | None:
         """Check whether ``token`` closes the field.
@@ -35,12 +58,15 @@ class Constraint(Protocol):
         Returns None if it does not. Otherwise returns the start of the
         token that still belongs to the field (maybe "").
         """
+        raise NotImplementedError
 
     def forced_rest(self, text: str) -> str:
         """Return text that is certain to follow ``text`` (maybe "")."""
+        raise NotImplementedError
 
     def is_done(self, text: str) -> bool:
         """Tell whether ``text`` cannot be extended any further."""
+        raise NotImplementedError
 
 
 def mask_logits(
@@ -63,14 +89,17 @@ def _ids_for_texts(vocab: Vocabulary, wanted: set[str]) -> np.ndarray:
     return np.array(found, dtype=np.int64)
 
 
-class ChoiceConstraint(BaseModel):
+class ChoiceConstraint(Constraint):
     """Output must be one of a fixed set of strings."""
 
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    vocab: Vocabulary
     options: list[str]
     quoted: bool = True
+
+    def can_start(self, text: str) -> bool:
+        """Accept the start of an option, or a whole quoted option."""
+        return self.closing_text("", text) is not None or any(
+            option.startswith(text) for option in self.options
+        )
 
     def allowed_ids(self, text: str) -> np.ndarray:
         """Tokens that extend ``text`` toward an option or close it."""
@@ -137,12 +166,9 @@ class LiteralStringConstraint(ChoiceConstraint):
         return None
 
 
-class StringConstraint(BaseModel):
+class StringConstraint(Constraint):
     """Output must be the body of a valid JSON string."""
 
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    vocab: Vocabulary
     max_length: int = 256
     _base: Any = PrivateAttr(default=None)
 
@@ -153,6 +179,9 @@ class StringConstraint(BaseModel):
             for token_id in self.vocab.special_ids:
                 token = self.vocab.text_of(token_id)
                 mask[token_id] = self._scan(token, False)[0]
+            for token_id in self.vocab.partial_ids:
+                token = self.vocab.text_of(token_id)
+                mask[token_id] = join_text("", token) is not None
             self._base = mask
         return np.asarray(self._base)
 
@@ -188,8 +217,20 @@ class StringConstraint(BaseModel):
                 return True, index
         return True, None
 
+    def can_start(self, text: str) -> bool:
+        """Accept any valid beginning of a JSON string body."""
+        return self._scan(text, False)[0] and (
+            join_text("", text) is not None
+        )
+
     def allowed_ids(self, text: str) -> np.ndarray:
         """Tokens that keep ``text`` a valid JSON string body."""
+        if is_partial(text):
+            # Finish the split character before anything else.
+            return np.array([
+                token_id for token_id in self.vocab.partial_ids
+                if join_text(text, self.vocab.text_of(token_id)) is not None
+            ], dtype=np.int64)
         pending = self._in_escape(text)
         if len(text) >= self.max_length and not pending:
             return _ids_for_texts(self.vocab, {'"'})
@@ -202,6 +243,7 @@ class StringConstraint(BaseModel):
             for char in _ESCAPABLE
             for token_id in self.vocab.by_first_char.get(char, [])
             if self._scan(self.vocab.text_of(token_id), True)[0]
+            and not is_partial(self.vocab.text_of(token_id))
         ]
         return np.array(sorted(found), dtype=np.int64)
 
@@ -221,12 +263,9 @@ class StringConstraint(BaseModel):
         return token[:quote]
 
 
-class NumberConstraint(BaseModel):
+class NumberConstraint(Constraint):
     """Output must be a JSON number, closed by a delimiter token."""
 
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    vocab: Vocabulary
     integer_only: bool = False
     max_length: int = 128
     candidates: list[str] | None = None
@@ -241,6 +280,10 @@ class NumberConstraint(BaseModel):
             self.candidates is None
             or any(value.startswith(text) for value in self.candidates)
         )
+
+    def can_start(self, text: str) -> bool:
+        """Accept a minus sign or the first digits."""
+        return self._prefix_ok(text)
 
     def _complete(self, text: str) -> bool:
         """Tell whether ``text`` is already a full number."""
@@ -294,6 +337,7 @@ def decode_field(
     context_ids: list[int],
     constraint: Constraint,
     vocab: Vocabulary,
+    opening: str = "",
 ) -> DecodeResult:
     """Generate one field token by token under a constraint.
 
@@ -305,6 +349,7 @@ def decode_field(
         context_ids: Token IDs already in the context.
         constraint: Rules for the tokens of this field.
         vocab: Token vocabulary.
+        opening: Text to write before the value (a space, maybe a quote).
 
     Returns:
         The generated text and the token IDs that were generated.
@@ -317,7 +362,7 @@ def decode_field(
     text = ""
 
     for _ in range(2048):
-        rest = constraint.forced_rest(text)
+        rest = "" if opening else constraint.forced_rest(text)
         if rest:
             # Only one continuation exists: no model call needed.
             forced = llm.encode(rest)
@@ -325,10 +370,13 @@ def decode_field(
             ids.extend(forced)
             text += rest
             continue
-        if constraint.is_done(text):
+        if not opening and constraint.is_done(text):
             return DecodeResult(text=text, token_ids=added)
 
-        allowed = constraint.allowed_ids(text)
+        allowed = (
+            constraint.opening_ids(opening) if opening
+            else constraint.allowed_ids(text)
+        )
         if allowed.size == 0:
             raise DecodingError("No valid token can continue the output.")
 
@@ -342,15 +390,16 @@ def decode_field(
         masked = mask_logits(logits, eligible)
         best = int(np.argmax(masked))
 
-        token = vocab.text_of(best)
+        token = vocab.text_of(best)[len(opening):]
         tail = constraint.closing_text(text, token)
         if tail is not None:
-            if tail:
-                added.extend(llm.encode(tail))
+            if opening + tail:
+                added.extend(llm.encode(opening + tail))
                 text += tail
             return DecodeResult(text=text, token_ids=added)
         ids.append(best)
         added.append(best)
-        text += token
+        text = join_text(text, token) or text + token
+        opening = ""
 
     raise DecodingError("Field generation did not terminate.")

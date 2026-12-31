@@ -1,24 +1,23 @@
 """Build the text given to the model before constrained decoding."""
 
-from src.validator import FunctionDefinition
+from src.validator import NO_CALL, FunctionDefinition
 
 _RULES = (
     "You translate a user request into a function call.\n"
-    "Choose exactly one function only if its description matches the "
-    "request and every required argument is explicitly supplied or "
-    "unambiguously implied by the request.\n"
-    'Otherwise output {"name": "", "parameters": {}}.\n'
-    "Reject unsupported operations, unrelated requests, incomplete, "
-    "ambiguous or extra arguments, and wrong types. Never guess. "
-    "For numeric parameters require explicit numeric literals.\n"
-    "Preserve argument order according to the meaning of the request. "
-    "Do not calculate the result. Escape JSON quotes and backslashes.\n"
-    "Copy argument values exactly from the request, without the quotes "
-    "that surround them.\n"
-    "A regex argument is only the pattern: [0-9]+ for numbers, "
-    "[aeiouAEIOU] for vowels, or the word itself for a given word.\n"
-    "A replacement argument is the literal text to insert; a symbol "
-    "named in words becomes the symbol, for example dash becomes -.\n"
+    "Choose the one function whose description matches what the request "
+    f"asks for. If none does, choose {NO_CALL}.\n"
+    "Do not calculate the result. Keep the arguments in the order the "
+    "request means. Copy values exactly from the request, without the "
+    "quotes around them, and escape JSON quotes and backslashes.\n"
+    "A regex argument is a pattern that matches what must be found. "
+    "A symbol named in words is written as the symbol.\n"
+    "Examples of arguments:\n"
+    "Swap the vowels in 'Big Sun' for hash signs -> "
+    '{"text": "Big Sun", "regex": "[aeiouAEIOU]", "replacement": "#"}\n'
+    "Swap the digits in 'a1b22' for stars -> "
+    '{"text": "a1b22", "regex": "[0-9]+", "replacement": "*"}\n'
+    "Swap the word 'red' for 'blue' in 'red car' -> "
+    '{"text": "red car", "regex": "red", "replacement": "blue"}\n'
 )
 
 
@@ -48,6 +47,10 @@ def build_prompt(
         The prompt text, ending right before the JSON answer.
     """
     functions = "\n".join(describe_function(item) for item in definitions)
+    functions += (
+        f"\n- {NO_CALL}(): Small talk, or a task that no function "
+        "above can do."
+    )
     return (
         f"<|im_start|>system\n{_RULES}Functions:\n{functions}<|im_end|>\n"
         f"<|im_start|>user\n{request}<|im_end|>\n"

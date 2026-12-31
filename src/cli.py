@@ -32,7 +32,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output",
         type=str,
-        default="data/output/function_calling_results.json",
+        default="data/output/function_calls.json",
         help="Path to the output JSON file.",
     )
 

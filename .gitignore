@@ -34,8 +34,7 @@ Thumbs.db
 !.env.example
 
 # Generated output
-data/output/*
-!data/output/.gitkeep
+data/output/
 
 # Logs
 *.log
